@@ -1,0 +1,10 @@
+{
+  "id": "redis",
+  "kind": "redis",
+  "name": "Redis",
+  "description": "Redis 5 至 7 / Valkey（纯 Rust RESP2/RESP3 实现，支持 TLS、ACL 与键浏览）",
+  "version": "0.1.0",
+  "apiVersion": "0.1.7",
+  "executable": "docklet-driver-redis",
+  "settings": []
+}

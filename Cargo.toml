@@ -1,0 +1,28 @@
+[package]
+name = "docklet-ext-redis"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Redis / Valkey driver for Docklet"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "docklet-driver-redis"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+docklet-driver-api = { git = "https://github.com/docklet-db/docklet-driver-api.git", tag = "v0.1.7", features = ["protocol"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[dev-dependencies]
+futures-executor = "0.3"
+
+[profile.release]
+lto = "thin"
+strip = true
