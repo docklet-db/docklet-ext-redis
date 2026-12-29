@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "docklet-ext-redis"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "docklet-driver-api",

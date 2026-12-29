@@ -544,14 +544,57 @@ async fn passwordless_redis_connects_without_secret_and_handles_select_and_error
         .unwrap();
     assert_eq!(r1.rows[0].0[0], Value::Text("v1".into()));
 
-    // Server error surfaces as DatabaseError::Query.
+    // Server error surfaces as DatabaseError::Query with server diagnostic context.
     let err = driver
         .execute_query(
             &summary.id,
             QueryRequest { query_id: QueryId("q4".into()), sql: "NO_SUCH_CMD".into(), max_rows: 10, allow_mutation: true },
         )
         .await;
-    assert!(matches!(err, Err(DatabaseError::Query { .. })));
+    match err {
+        Err(DatabaseError::Query { message, .. }) => {
+            assert!(message.contains("[server: Redis "), "expected server context in error: {message}");
+        }
+        other => panic!("expected Query error, got {other:?}"),
+    }
 
     driver.disconnect(&summary.id).await.unwrap();
+}
+
+#[test]
+fn parse_server_version_handles_redis_derivatives_and_cluster() {
+    use docklet_ext_redis::parse_server_version;
+
+    assert_eq!(
+        parse_server_version("valkey_version:8.0.1\nredis_version:7.2.4\n"),
+        Some("Valkey 8.0.1".into())
+    );
+    assert_eq!(
+        parse_server_version("dragonfly_version:df-v1.22.0\nredis_version:7.2.0\n"),
+        Some("Dragonfly df-v1.22.0".into())
+    );
+    assert_eq!(
+        parse_server_version("garnet_version:1.0.35\nredis_version:7.2.0\n"),
+        Some("Garnet 1.0.35".into())
+    );
+    assert_eq!(
+        parse_server_version("keydb_version:6.3.4\nredis_version:6.2.0\n"),
+        Some("KeyDB 6.3.4".into())
+    );
+    assert_eq!(
+        parse_server_version("kvrocks_version:2.9.0\nredis_version:4.0.0\n"),
+        Some("Kvrocks 2.9.0".into())
+    );
+    assert_eq!(
+        parse_server_version("tair_version:1.2.3\nredis_version:6.0.0\ncluster_enabled:1\n"),
+        Some("Tair 1.2.3 (Cluster)".into())
+    );
+    assert_eq!(
+        parse_server_version("server_name:Upstash\nredis_version:6.2.6\n"),
+        Some("Upstash (Redis 6.2.6)".into())
+    );
+    assert_eq!(
+        parse_server_version("redis_version:7.4.1\nredis_mode:cluster\n"),
+        Some("Redis 7.4.1 (Cluster)".into())
+    );
 }

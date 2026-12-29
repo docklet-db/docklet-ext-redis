@@ -52,7 +52,37 @@ struct SessionState {
 
 struct Session {
     params: RedisParams,
+    server_version: Option<String>,
     state: AsyncMutex<SessionState>,
+}
+
+fn attach_server_context(err: DatabaseError, server: Option<&str>, op: Option<&str>) -> DatabaseError {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(srv) = server.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("server: {srv}"));
+    }
+    if let Some(op_name) = op.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("op: {op_name}"));
+    }
+    if parts.is_empty() {
+        return err;
+    }
+    let suffix = format!("\n[{}]", parts.join(" | "));
+    match err {
+        DatabaseError::Query { mut message, sql_state } => {
+            if !message.contains("\n[server:") {
+                message.push_str(&suffix);
+            }
+            DatabaseError::Query { message, sql_state }
+        }
+        DatabaseError::ConnectionFailed { mut message } => {
+            if !message.contains("\n[server:") {
+                message.push_str(&suffix);
+            }
+            DatabaseError::ConnectionFailed { message }
+        }
+        other => other,
+    }
 }
 
 pub struct RedisDriver {
@@ -275,7 +305,7 @@ async fn establish(params: &RedisParams, db: u16) -> Result<(RespConn, Option<St
     }
 
     // Read server version via INFO server (fallback to PING when INFO is ACL-restricted).
-    let version = match exec_raw(&mut conn, &[b"INFO".to_vec(), b"server".to_vec()]).await? {
+    let mut version = match exec_raw(&mut conn, &[b"INFO".to_vec(), b"server".to_vec()]).await? {
         RespValue::BulkString(bytes) => parse_server_version(&String::from_utf8_lossy(&bytes)),
         RespValue::SimpleString(s) => parse_server_version(&s),
         RespValue::Error(msg) if is_auth_redis_error(&msg) => return Err(DatabaseError::AuthenticationFailed),
@@ -287,6 +317,12 @@ async fn establish(params: &RedisParams, db: u16) -> Result<(RespConn, Option<St
             }
         }
     };
+    if cluster_mode
+        && let Some(ref mut v) = version
+        && !v.contains("Cluster")
+    {
+        v.push_str(" (Cluster)");
+    }
 
     Ok((conn, version, cluster_mode))
 }
@@ -301,21 +337,64 @@ async fn exec_raw(conn: &mut RespConn, args: &[Vec<u8>]) -> Result<RespValue, Da
         .map_err(|e| DatabaseError::ConnectionFailed { message: e.to_string() })
 }
 
-fn parse_server_version(info: &str) -> Option<String> {
+/// Extracts a concise server identity from Redis `INFO server` output, supporting Redis,
+/// Valkey, Dragonfly, Garnet, KeyDB, Kvrocks, Tair, Upstash, and cluster mode indicators.
+pub fn parse_server_version(info: &str) -> Option<String> {
     let mut redis_ver: Option<String> = None;
     let mut valkey_ver: Option<String> = None;
     let mut dragonfly_ver: Option<String> = None;
+    let mut garnet_ver: Option<String> = None;
+    let mut keydb_ver: Option<String> = None;
+    let mut kvrocks_ver: Option<String> = None;
+    let mut tair_ver: Option<String> = None;
+    let mut server_name: Option<String> = None;
+    let mut is_cluster = false;
+
     for line in info.lines() {
         let line = line.trim();
-        if let Some(v) = line.strip_prefix("valkey_version:") {
-            valkey_ver = Some(format!("Valkey {}", v.trim()));
-        } else if let Some(v) = line.strip_prefix("dragonfly_version:") {
-            dragonfly_ver = Some(format!("Dragonfly {}", v.trim()));
-        } else if let Some(v) = line.strip_prefix("redis_version:") {
-            redis_ver = Some(format!("Redis {}", v.trim()));
+        let Some((key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let val = raw_val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "valkey_version" => valkey_ver = Some(format!("Valkey {val}")),
+            "dragonfly_version" => dragonfly_ver = Some(format!("Dragonfly {val}")),
+            "garnet_version" => garnet_ver = Some(format!("Garnet {val}")),
+            "keydb_version" => keydb_ver = Some(format!("KeyDB {val}")),
+            "kvrocks_version" => kvrocks_ver = Some(format!("Kvrocks {val}")),
+            "tair_version" => tair_ver = Some(format!("Tair {val}")),
+            "server_name" => server_name = Some(val.to_owned()),
+            "redis_version" => redis_ver = Some(val.to_owned()),
+            "redis_mode" if val.eq_ignore_ascii_case("cluster") => is_cluster = true,
+            "cluster_enabled" if val == "1" => is_cluster = true,
+            _ => {}
         }
     }
-    valkey_ver.or(dragonfly_ver).or(redis_ver)
+
+    let base = valkey_ver
+        .or(dragonfly_ver)
+        .or(garnet_ver)
+        .or(keydb_ver)
+        .or(kvrocks_ver)
+        .or(tair_ver)
+        .or_else(|| match (server_name.as_deref(), redis_ver.as_deref()) {
+            (Some(name), Some(ver)) if !name.eq_ignore_ascii_case("redis") => {
+                Some(format!("{name} (Redis {ver})"))
+            }
+            (_, Some(ver)) => Some(format!("Redis {ver}")),
+            (Some(name), None) => Some(name.to_owned()),
+            (None, None) => None,
+        });
+
+    base.map(|mut s| {
+        if is_cluster && !s.contains("Cluster") {
+            s.push_str(" (Cluster)");
+        }
+        s
+    })
 }
 
 fn parse_db_name(schema: &str) -> Option<u16> {
@@ -1172,6 +1251,7 @@ impl DatabaseDriver for RedisDriver {
         let id = ConnectionId(format!("redis-{}", self.next_id.fetch_add(1, Ordering::Relaxed)));
         let session = Arc::new(Session {
             params,
+            server_version: server_version.clone(),
             state: AsyncMutex::new(SessionState {
                 conn: Some(conn),
                 current_db: initial_db,
@@ -1202,7 +1282,9 @@ impl DatabaseDriver for RedisDriver {
         let session = self.session(connection)?;
         self.run_on_rt(async move {
             let mut state = session.state.lock().await;
-            let res = handle_keyspace(&mut state, &session.params, QueryId("schemas".into()), Instant::now()).await?;
+            let res = handle_keyspace(&mut state, &session.params, QueryId("schemas".into()), Instant::now())
+                .await
+                .map_err(|e| attach_server_context(e, session.server_version.as_deref(), Some("list_schemas")))?;
             let schemas = res
                 .rows
                 .into_iter()
@@ -1229,7 +1311,9 @@ impl DatabaseDriver for RedisDriver {
                 b"*".to_vec(),
                 b"200".to_vec(),
             ];
-            let res = handle_scan(&mut state, &session.params, &args, QueryId("tables".into()), Instant::now()).await?;
+            let res = handle_scan(&mut state, &session.params, &args, QueryId("tables".into()), Instant::now())
+                .await
+                .map_err(|e| attach_server_context(e, session.server_version.as_deref(), Some("list_tables")))?;
             let tables = res
                 .rows
                 .into_iter()
@@ -1341,7 +1425,7 @@ impl DatabaseDriver for RedisDriver {
                 };
 
                 let res = tokio::select! {
-                    r = step => r?,
+                    r = step => r.map_err(|e| attach_server_context(e, session.server_version.as_deref(), None))?,
                     _ = cancel.notified() => {
                         // Drop socket so an aborted response cannot desync the next command.
                         state.conn = None;
